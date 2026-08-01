@@ -1,0 +1,23 @@
+[project]
+name = "flux-serverless"
+version = "1.0.0"
+description = "FLUX.1-dev text-to-image worker for Runpod Serverless"
+readme = "README.md"
+requires-python = ">=3.10"
+# These two are for test_endpoint.py, which calls a deployed endpoint over HTTP.
+# The worker's own dependencies are pinned in requirements.txt and installed into
+# the Docker image; nothing here runs on the GPU.
+dependencies = [
+    "requests>=2.31",
+    "pillow>=10.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    # The offline suite stubs torch and diffusers but imports the real runpod SDK.
+    # runpod is pinned because two tests assert version-specific SDK bugs (see
+    # tests/test_handler.py); a fixed future release would legitimately break them.
+    "runpod==1.11.0",
+    "huggingface-hub==1.26.0",
+]

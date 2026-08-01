@@ -1,0 +1,22 @@
+# Keep the build context small. The model is fetched inside the build, never COPYed in.
+# Note: unlike .gitignore, .dockerignore patterns are not recursive by default,
+# so the cache directories need the **/ prefix.
+.env
+.env.*
+.git/
+.gitignore
+models/
+outputs/
+samples/
+tests/
+**/.pytest_cache
+**/__pycache__
+**/*.py[cod]
+.venv/
+venv/
+*.md
+*.pdf
+.idea/
+.vscode/
+uv.lock
+test_endpoint.py

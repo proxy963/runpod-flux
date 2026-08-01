@@ -1,0 +1,30 @@
+# Secrets. The HF token and API keys live in .env, which never gets committed.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Model weights are downloaded during the image build (33.75 GB), never committed.
+models/
+*.safetensors
+*.gguf
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Local test output
+outputs/
+*.local.png
+*.local.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
