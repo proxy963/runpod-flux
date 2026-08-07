@@ -98,6 +98,9 @@ class FakePipeline:
 
 PIPELINE = FakePipeline()
 
+# Grows by one whenever the worker calls torch.cuda.empty_cache().
+EMPTY_CACHE_CALLS: list = []
+
 
 def _install_stubs(cuda_available: bool = True) -> None:
     torch = types.ModuleType("torch")
@@ -108,9 +111,19 @@ def _install_stubs(cuda_available: bool = True) -> None:
         pass
 
     torch.OutOfMemoryError = OutOfMemoryError
+
+    class _FakeTensor:
+        def sum(self):
+            return self
+
+        def item(self):
+            return 0.0
+
+    torch.zeros = lambda *args, **kwargs: _FakeTensor()  # the CUDA context probe
     torch.cuda = types.SimpleNamespace(
         is_available=lambda: cuda_available,
         get_device_name=lambda index: STUB_GPU,
+        empty_cache=lambda: EMPTY_CACHE_CALLS.append(1),
     )
     sys.modules["torch"] = torch
 

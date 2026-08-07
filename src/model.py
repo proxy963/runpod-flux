@@ -26,6 +26,10 @@ import time
 REPO_ID = os.environ.get("MODEL_REPO_ID", "black-forest-labs/FLUX.1-dev")
 MODEL_PATH = os.environ.get("MODEL_PATH", "/models/FLUX.1-dev")
 
+# Written by download() from the Hub's per-file metadata, read back by verify().
+# Size floors catch a missing shard; only exact sizes catch a truncated one.
+MANIFEST_NAME = ".weights-manifest.json"
+
 # Pinned so builds are reproducible and so the Dockerfile's two download RUNs
 # cannot mix revisions if upstream pushes between them. `check` audits this
 # exact revision. Override with MODEL_REVISION to bump it.
@@ -202,6 +206,28 @@ def download(layer: str, dest: str) -> int:
         f"[download] layer={layer} done in {time.perf_counter() - started:.0f}s; "
         f"{dest} holds {directory_size(dest) / GB:.2f} GB"
     )
+
+    # Record the Hub's exact per-file sizes for this layer, so verify() can catch a
+    # truncated shard that still clears the coarse floors. Merged across layers:
+    # the Dockerfile calls download twice into the same dest.
+    from huggingface_hub import HfApi
+
+    info = HfApi(token=token).model_info(REPO_ID, revision=REVISION, files_metadata=True)
+    manifest_path = os.path.join(dest, MANIFEST_NAME)
+    manifest: dict[str, int] = {}
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    manifest.update(
+        {
+            sibling.rfilename: sibling.size
+            for sibling in info.siblings
+            if sibling.size and any(fnmatch.fnmatch(sibling.rfilename, p) for p in patterns)
+        }
+    )
+    with open(manifest_path, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, sort_keys=True)
+    print(f"[download] manifest holds {len(manifest)} file sizes")
     return 0
 
 
@@ -237,6 +263,27 @@ def verify(dest: str) -> int:
                 f"{name}/ holds {size:,} bytes, below its {floor:,} floor: "
                 "a file inside it is missing or truncated."
             )
+
+    manifest_path = os.path.join(dest, MANIFEST_NAME)
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as handle:
+            expected = json.load(handle)
+        matched = 0
+        for rel, size in sorted(expected.items()):
+            path = os.path.join(dest, rel)
+            if not os.path.isfile(path):
+                problems.append(f"manifest: {rel} is missing")
+            elif os.path.getsize(path) != size:
+                problems.append(
+                    f"manifest: {rel} is {os.path.getsize(path):,} bytes, "
+                    f"expected {size:,} — truncated or corrupted download."
+                )
+            else:
+                matched += 1
+        print(f"  manifest: {matched}/{len(expected)} files exact-size match")
+    else:
+        # Images built before the manifest existed still verify via the floors.
+        print("  manifest: absent; relying on size floors only")
 
     total = directory_size(dest)
     print(f"  {'-' * 7}\n  {total / GB:7.2f} GB  total")

@@ -71,7 +71,7 @@ curl -s -X POST "https://api.runpod.ai/v2/$EP/runsync?wait=180000" \
 No seed was given, so the handler draws one and returns it in `parameters.seed`. Reuse it to
 regenerate the same image.
 
-**2. Reproducible: same seed, byte-identical image**
+**2. Reproducible: same seed, byte-identical image (same worker / GPU class)**
 
 ```bash
 curl -s -X POST "https://api.runpod.ai/v2/$EP/runsync?wait=180000" \
@@ -277,9 +277,13 @@ finished image is a 27.65 GB compressed pull, about 43 GB on disk.
    ```bash
    export HF_TOKEN=hf_...
    docker build --target full --platform linux/amd64 \
-     --secret id=hf_token,env=HF_TOKEN -t <you>/flux-serverless:v1 .
-   docker push <you>/flux-serverless:v1
+     --secret id=hf_token,env=HF_TOKEN \
+     --build-arg BUILD_ID=0.0.3 -t <you>/flux-serverless:0.0.3 .
+   docker push <you>/flux-serverless:0.0.3
    ```
+   Tags are immutable releases (see Versions below); `BUILD_ID` is echoed as
+   `worker.build` in every response, so a rollout is verified from the data path rather
+   than the console, which keeps showing the new version while stale workers drain.
    Keep the Docker Hub repository private: the image contains the FLUX.1-dev weights, and the
    license does not allow redistributing them publicly. The endpoint pulls it with a registry
    credential (Runpod console, Settings, Container Registry Auth).
@@ -364,10 +368,36 @@ Two more results from the same experiment:
 - Bigger GPUs do not absorb concurrency. The batch-4 gain is 1.03x to 1.06x on every card from
   the A40 to the H200; a single 1024x1024 stream saturates all of them. Throughput comes from
   faster single images and more workers; packing more work onto one card gains 3 to 6%.
-- Blackwell cannot run this image. The RTX PRO 6000 (sm_120) crash-loops, because this build
-  is torch 2.6.0+cu124 and its compiled architectures stop at sm_90. Running on Blackwell
-  needs a rebuild on torch 2.7+/cu128, so the torch version in the image limits which GPU
-  types you can rent.
+- The torch build inside the image decides which GPUs you may rent. This deployed build
+  (0.0.1) is torch 2.6.0+cu124, compiled architectures sm_50-90: on a Blackwell card it
+  crash-loops with zero container output — measured as 7 restarts in 95 s and $0.10 billed
+  for no jobs. The 0.0.2 build pins torch 2.11.0+cu128 (sm_75-120) and runs Ampere through
+  Blackwell from one image; its measurements follow.
+
+### Blackwell, measured (0.0.2: torch 2.11.0 + cu128)
+
+The cu128 rebuild makes Blackwell schedulable, so the tier question was re-measured with
+every card on the same 0.0.2 image — H100 and A40 re-baselined too, because torch 2.11
+alone is worth 3-6% (A40 30.27 -> 28.50 s, H100 6.71 -> 6.49 s) and numbers do not compare
+across builds.
+
+| GPU | s/image | serverless $/hr | all-in $/image | batch-4 gain |
+|---|---|---|---|---|
+| B200 (180 GB, sm_100) | 3.76 | 8.64 | 0.0113 | 0.98x |
+| H100 80GB | 6.49 | 4.55 | 0.0121 | 1.04x |
+| RTX PRO 6000 (96 GB, sm_120) | 8.81 | 3.49 | 0.0138 | 0.96x |
+| A40 (this endpoint) | 28.50 | 1.22 | 0.0268 | 1.05x |
+
+The B200 replaces the H100 as the production recommendation: 1.73x faster and about 7%
+cheaper all-in. On the GPU line alone the H100 is still narrowly cheaper ($0.0082 vs
+$0.0090 per image); the flat per-second platform fee flips the order because it prices
+seconds and the B200 uses the fewest — the same mechanism that flipped A40 -> H100, one
+tier further. Billing confirms the flat-fee model extends to Blackwell: fee/GPU ratios of
+0.27 (B200) and 0.67 (RTX PRO 6000) are exactly what ~$0.0006/worker-second predicts over
+each tier's rate. Batching stays a non-lever on Blackwell (0.96-1.05x) — four GPU
+generations in a row now. Caveats: one worker, one host, about seven minutes of load per
+tier, and B200 capacity was graded Low — the benchmark's first B200 job sat THROTTLED for
+31 minutes before a card freed up, which matters if you plan to burst-scale on that tier.
 
 For comparison, Runpod's managed FLUX.1-dev endpoint charges about $0.021 per 1024x1024 image,
 which is cheaper than this one. A custom endpoint gets you pinned weights, a fixed revision, and
@@ -409,6 +439,18 @@ while one worker holds several queued jobs and another sits unused. It also infl
 `executionTime` about 2.3x for identical work, since the clock starts when a job is claimed,
 and a timeout sized for one job kills the whole claimed batch. This endpoint leaves it
 at 1 (`WORKER_CONCURRENCY`, an endpoint environment variable).
+
+## Versions
+
+| tag | contents | status |
+|---|---|---|
+| `0.0.1` | torch 2.6.0+cu124 (sm_50-90) | **deployed** on the live endpoint |
+| `0.0.2` | same handler, torch 2.11.0+cu128 (sm_75-120: adds Blackwell) | published and benchmarked, not deployed |
+| main (unreleased) | 0.0.2 base plus: `worker.build` echo, job-id in every log line, CUDA context probe behind `refresh_worker` (catches cuBLAS-style errors with no "cuda" in the text), allocator cache release after OOM, pinned-revision preference on the cached-model path, exact-size weight manifest checked by `model.py verify`, pin-drift test | next build |
+
+Every number in this README is from the deployed `0.0.1` unless the section says otherwise
+(the Blackwell table is `0.0.2`). Tags are immutable: a release is a new tag, never a
+re-push, because hosts with a cached digest see no reason to re-pull a moved tag.
 
 ## Files
 

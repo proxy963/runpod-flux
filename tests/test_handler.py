@@ -191,6 +191,7 @@ def test_response_shape(run):
         "strategy": "baked",
         "gpu": STUB_GPU,
         "memory_mode": "resident",
+        "build": "dev",
     }
 
 
@@ -666,3 +667,73 @@ def test_worker_concurrency_reaches_the_sdk_config(monkeypatch):
     finally:
         monkeypatch.delenv("WORKER_CONCURRENCY", raising=False)
         _reimport_handler()
+
+
+def test_cublas_failures_without_cuda_text_still_refresh(run, pipeline, monkeypatch):
+    """CUBLAS_STATUS_EXECUTION_FAILED carries no 'cuda' substring, so the text
+    match alone would leave a poisoned worker serving failures until idle-out.
+    The context probe catches what the text cannot."""
+
+    def poisoned(*args, **kwargs):
+        raise RuntimeError("device-side assert triggered")
+
+    pipeline.raise_exc = RuntimeError("CUBLAS_STATUS_EXECUTION_FAILED during GEMM")
+    monkeypatch.setattr(sys.modules["torch"], "zeros", poisoned)
+    result = run(VALID)
+    assert result["refresh_worker"] is True
+    assert "CUBLAS" not in result["error"]  # detail stays in the worker logs
+
+
+def test_oom_empties_the_allocator_cache(run, pipeline):
+    """After OOM the worker keeps serving; a fragmented allocator must not be
+    what fails the next request."""
+    from conftest import EMPTY_CACHE_CALLS
+
+    before = len(EMPTY_CACHE_CALLS)
+    pipeline.raise_oom = True
+    run(VALID)
+    assert len(EMPTY_CACHE_CALLS) == before + 1
+
+
+def test_build_id_is_echoed(run, worker):
+    """The response must identify the build it came from: rolling releases keep
+    stale workers serving the old image while the console shows the new one."""
+    assert run(VALID)["worker"]["build"] == worker.BUILD_ID == "dev"
+
+
+def test_success_log_carries_the_job_id(run, capsys):
+    """Support starts from a job id; a log line without one is timestamp
+    archaeology."""
+    run(VALID)
+    assert "job=test" in capsys.readouterr().out
+
+
+def test_runpod_cache_prefers_the_pinned_revision(worker, monkeypatch, tmp_path):
+    """Two staged snapshots: the newer one is the wrong revision. Loading it
+    silently would break the reproducibility contract only for the cache path."""
+    import os
+
+    from src.model import REVISION
+
+    snapshots = (
+        tmp_path
+        / "hub"
+        / ("models--" + worker.MODEL_REPO_ID.replace("/", "--"))
+        / "snapshots"
+    )
+
+    def stage(name, mtime):
+        snap = snapshots / name
+        (snap / "transformer").mkdir(parents=True)
+        (snap / "model_index.json").write_text("{}")
+        os.utime(snap, (mtime, mtime))
+        return snap
+
+    stage("f" * 40, mtime=2_000_000_000)  # newest by mtime, wrong revision
+    pinned = stage(REVISION, mtime=1_000_000_000)
+
+    monkeypatch.setattr(worker, "MODEL_PATH", str(tmp_path / "nowhere"))
+    monkeypatch.setattr(worker, "RUNPOD_CACHE_HUB", str(tmp_path / "hub"))
+    source, strategy = worker._resolve_model()
+    assert strategy == "runpod_cache"
+    assert source == str(pinned)

@@ -173,9 +173,56 @@ def test_download_pins_the_revision(monkeypatch, tmp_path):
     monkeypatch.setattr(
         huggingface_hub, "snapshot_download", lambda **kwargs: captured.update(kwargs)
     )
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi)  # manifest metadata
     assert model.download("encoders", str(tmp_path)) == 0
     assert captured["revision"] == model.REVISION
     assert len(model.REVISION) == 40  # a commit sha, not a branch name
+
+
+def test_download_writes_the_manifest(monkeypatch, tmp_path):
+    """The manifest is verify()'s source of exact expected sizes; it must hold
+    the files the layer's patterns matched, and only those."""
+    import huggingface_hub
+
+    monkeypatch.setattr(model, "get_token", lambda: "hf_test")
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kwargs: None)
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi)
+    _FakeHfApi.sizes = [9_000_000_000, 800_000_000]  # transformer/shard-{0,1}
+
+    assert model.download("transformer", str(tmp_path)) == 0
+    manifest = json.loads((tmp_path / model.MANIFEST_NAME).read_text())
+    assert manifest == {
+        "transformer/shard-0.safetensors": 9_000_000_000,
+        "transformer/shard-1.safetensors": 800_000_000,
+    }
+
+    # The encoders layer matches none of the fake's transformer files, and the
+    # merge must not erase what the first RUN recorded.
+    assert model.download("encoders", str(tmp_path)) == 0
+    assert json.loads((tmp_path / model.MANIFEST_NAME).read_text()) == manifest
+
+
+def test_verify_manifest_catches_a_truncated_file(tmp_path, monkeypatch):
+    """The whole point: a shard short by one chunk still clears every floor, and
+    only the exact-size comparison notices."""
+    monkeypatch.setattr(model, "MIN_TOTAL_BYTES", 0)
+    monkeypatch.setattr(model, "COMPONENT_FLOORS", {})
+    root = build_tree(tmp_path / "truncated")
+    (root / "transformer" / "shard.bin").write_bytes(b"x" * 1000)
+
+    (root / model.MANIFEST_NAME).write_text(json.dumps({"transformer/shard.bin": 1000}))
+    assert model.verify(str(root)) == 0
+
+    (root / model.MANIFEST_NAME).write_text(json.dumps({"transformer/shard.bin": 2000}))
+    assert model.verify(str(root)) == 1
+
+
+def test_verify_manifest_catches_a_missing_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(model, "MIN_TOTAL_BYTES", 0)
+    monkeypatch.setattr(model, "COMPONENT_FLOORS", {})
+    root = build_tree(tmp_path / "gone")
+    (root / model.MANIFEST_NAME).write_text(json.dumps({"transformer/nope.bin": 5}))
+    assert model.verify(str(root)) == 1
 
 
 class _FakeHfApi:

@@ -27,6 +27,11 @@ MODEL_REPO_ID = os.environ.get("MODEL_REPO_ID", "black-forest-labs/FLUX.1-dev")
 MODEL_PATH = os.environ.get("MODEL_PATH", "/models/FLUX.1-dev")
 RUNPOD_CACHE_HUB = "/runpod-volume/huggingface-cache/hub"
 
+# Baked by the Dockerfile (--build-arg BUILD_ID=...) and echoed in every response.
+# Rolling releases keep stale workers serving the old image while the console
+# already shows the new one, so a release is only proven from the data path.
+BUILD_ID = os.environ.get("BUILD_ID", "dev")
+
 # resident keeps everything on the GPU; the offload modes trade speed for VRAM on
 # smaller cards. An unknown value stops the worker here. If it fell through to
 # resident, a smaller card would OOM at request time instead of at startup.
@@ -127,8 +132,11 @@ def _resolve_model() -> tuple[str, str]:
     if os.path.isfile(os.path.join(MODEL_PATH, "model_index.json")):
         return MODEL_PATH, "baked"
 
-    # Take the newest snapshot (glob order is hash order, so it means nothing) and
-    # require transformer/ to exist. A partially staged snapshot can carry
+    # Prefer the snapshot matching the pinned revision (cache snapshot dirs are
+    # named by commit hash); otherwise take the newest and say so — the other two
+    # strategies enforce the pin, and this one silently loading a different
+    # revision would break the reproducibility contract without a trace. Every
+    # candidate must carry transformer/: a partially staged snapshot can hold
     # model_index.json alone and would fail later inside from_pretrained.
     folder = "models--" + MODEL_REPO_ID.replace("/", "--")
     snapshots = sorted(
@@ -136,10 +144,16 @@ def _resolve_model() -> tuple[str, str]:
         key=os.path.getmtime,
         reverse=True,
     )
-    for path in snapshots:
+    pinned = [p for p in snapshots if os.path.basename(p).startswith(MODEL_REVISION)]
+    for path in pinned + [p for p in snapshots if p not in pinned]:
         if os.path.isfile(os.path.join(path, "model_index.json")) and os.path.isdir(
             os.path.join(path, "transformer")
         ):
+            if path not in pinned:
+                print(
+                    f"WARNING: runpod cache snapshot {os.path.basename(path)[:12]} does not "
+                    f"match the pinned revision {MODEL_REVISION[:12]}; loading it anyway."
+                )
             return path, "runpod_cache"
 
     warning = (
@@ -200,7 +214,7 @@ PIPELINE.set_progress_bar_config(disable=True)
 
 MODEL_LOAD_S = round(time.perf_counter() - _started, 2)
 GPU_NAME = torch.cuda.get_device_name(0)
-print(f"[startup] ready in {MODEL_LOAD_S}s on {GPU_NAME} ({MEMORY_MODE})")
+print(f"[startup] ready in {MODEL_LOAD_S}s on {GPU_NAME} ({MEMORY_MODE}, build={BUILD_ID})")
 
 
 def _snap(value: int) -> int:
@@ -228,19 +242,33 @@ def _encode(image, output_format: str) -> str:
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
+def _cuda_context_ok() -> bool:
+    """Probe the CUDA context with one trivial op. A device assert or illegal
+    memory access poisons the context for the whole process, after which every
+    kernel launch raises — but the exception that *caused* it does not always
+    say so: CUBLAS_STATUS_EXECUTION_FAILED carries no 'cuda' substring at all,
+    which is why this probe exists instead of pattern-matching exception text."""
+    try:
+        torch.zeros(4, device="cuda").sum().item()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def handler(job: dict[str, Any]) -> dict[str, Any]:
     # An exception escaping this function makes the SDK send the caller the full
     # traceback plus the worker hostname and id, so caller-controlled input must
     # never raise. rp_validator itself can raise on valid JSON in runpod 1.11.0:
     # non-dict input hits .copy(), and a huge number in the float-typed
     # guidance_scale overflows the int-to-float coercion.
+    job_id = job.get("id", "unknown")
     raw = job.get("input")
     if not isinstance(raw, dict):
         return _invalid([f"input must be a JSON object; got {type(raw).__name__}."])
     try:
         validated = rp_validator.validate(raw, INPUT_SCHEMA)
     except Exception:  # noqa: BLE001
-        print(f"[handler] validator crashed\n{traceback.format_exc()}")
+        print(f"[handler] job={job_id} validator crashed\n{traceback.format_exc()}")
         return _invalid(["input could not be validated; check field types and magnitudes."])
     if "errors" in validated:
         return _invalid(validated["errors"])
@@ -290,6 +318,10 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             generator=generator,
         ).images
     except torch.OutOfMemoryError as exc:
+        # OOM does not poison the context, so the worker survives — but hand the
+        # allocator its memory back: a fragmented cache after OOM can fail the
+        # next allocation the card actually has room for.
+        torch.cuda.empty_cache()
         return {
             "error": (
                 f"out of GPU memory: {exc}. FLUX.1-dev needs about 37 GB resident at "
@@ -301,16 +333,21 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
         # The traceback stays in the worker logs. Callers get the exception type
         # only, because CUDA and driver errors arrive as bare RuntimeErrors whose
         # messages can contain host paths.
-        print(f"[handler] generation failed\n{traceback.format_exc()}")
+        print(f"[handler] job={job_id} generation failed\n{traceback.format_exc()}")
         response: dict[str, Any] = {
             "error": f"generation failed: {type(exc).__name__}. See worker logs for detail."
         }
-        # A device assert or illegal memory access poisons the CUDA context of the
-        # whole process, and every later job on this worker would then fail
-        # instantly. refresh_worker asks the platform to replace the worker after
-        # this response is delivered.
+        # A poisoned CUDA context fails every later job on this worker while
+        # billing for each. refresh_worker asks the platform to replace the
+        # worker after this response is delivered. The text match catches the
+        # classic messages cheaply; the probe catches the ones it cannot.
         text = f"{type(exc).__name__} {exc}".lower()
-        if "cuda" in text or "device-side" in text or "illegal memory" in text:
+        if (
+            "cuda" in text
+            or "device-side" in text
+            or "illegal memory" in text
+            or not _cuda_context_ok()
+        ):
             response["refresh_worker"] = True
         return response
     inference_s = time.perf_counter() - started
@@ -333,7 +370,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             payload_bytes = sum(len(item) for item in encoded)
     except Exception as exc:  # noqa: BLE001
         # Same rule as generation: nothing caller-facing may carry a traceback.
-        print(f"[handler] encoding failed\n{traceback.format_exc()}")
+        print(f"[handler] job={job_id} encoding failed\n{traceback.format_exc()}")
         return {"error": f"encoding failed: {type(exc).__name__}. See worker logs for detail."}
 
     if payload_bytes > MAX_PAYLOAD_BYTES:
@@ -347,9 +384,9 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
         }
 
     print(
-        f"[handler] {len(images)} image(s) at {params['width']}x{params['height']}, "
-        f"{params['num_inference_steps']} steps, {inference_s:.2f}s, "
-        f"{payload_bytes / 1048576:.1f} MiB"
+        f"[handler] job={job_id} {len(images)} image(s) at "
+        f"{params['width']}x{params['height']}, {params['num_inference_steps']} steps, "
+        f"{inference_s:.2f}s, {payload_bytes / 1048576:.1f} MiB"
     )
 
     response = {
@@ -361,7 +398,12 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             "model_load_s": MODEL_LOAD_S,
         },
         "payload_base64_bytes": payload_bytes,
-        "worker": {"strategy": STRATEGY, "gpu": GPU_NAME, "memory_mode": MEMORY_MODE},
+        "worker": {
+            "strategy": STRATEGY,
+            "gpu": GPU_NAME,
+            "memory_mode": MEMORY_MODE,
+            "build": BUILD_ID,
+        },
     }
     if adjustments:
         response["adjustments"] = adjustments

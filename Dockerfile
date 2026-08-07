@@ -23,6 +23,12 @@ ARG PYTHON_BASE=python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee5681578828
 
 FROM ${PYTHON_BASE} AS base
 
+# Baked build identity, echoed as worker.build in every response. Releases are
+# verified from the data path — during rolling releases the console shows the new
+# version while stale workers keep serving the old one. Declared here, assigned
+# as the LAST layer of each runnable stage so it never invalidates build cache.
+ARG BUILD_ID=dev
+
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -32,8 +38,10 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # torch comes from the PyTorch index to pin the CUDA flavor explicitly. Installed
-# in its own layer so a requirements.txt edit does not re-download 2.5 GB.
-RUN pip install --no-cache-dir torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+# in its own layer so a requirements.txt edit does not re-download the ~3 GB wheel.
+# cu128 adds Blackwell kernels (B200 sm_100, RTX PRO 6000 sm_120) that the cu124
+# build lacked — cu124 covered sm_50-90 only and crash-looped on Blackwell hosts.
+RUN pip install --no-cache-dir torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
@@ -47,6 +55,8 @@ FROM base AS slim
 
 COPY handler.py test_input.json ./
 COPY src ./src
+ARG BUILD_ID
+ENV BUILD_ID=${BUILD_ID}
 CMD ["python3", "-u", "handler.py"]
 
 # --------------------------------------------------------------------------
@@ -111,4 +121,6 @@ COPY src ./src
 # at runtime. Only set on `full`; `slim` relies on the fallbacks in src/app.py.
 ENV HF_HUB_OFFLINE=1
 
+ARG BUILD_ID
+ENV BUILD_ID=${BUILD_ID}
 CMD ["python3", "-u", "handler.py"]
