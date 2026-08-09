@@ -1,0 +1,47 @@
+# Quantized variants: a pre-quantized bitsandbytes snapshot baked in place of the
+# 33.75 GB bf16 tree. int8 (~17 GB, near-lossless) fits 24 GB cards; nf4 (~10.6 GB,
+# mild loss) fits 16 GB. Smaller images, faster pulls, cheaper GPUs than bf16's
+# 48 GB floor. The snapshot (from flux-local/quantize_save.py) enters as a NAMED
+# build context — BuildKit on Windows cannot checksum a COPY that crosses an
+# NTFS junction, and the snapshot lives on another drive behind one:
+#
+#   cd D:\projects\runpod
+#   docker build -f serverless/Dockerfile.quant --platform linux/amd64 \
+#       --build-context snapshot=C:\models\flux-int8 \
+#       --build-arg BUILD_ID=0.0.3-int8 -t <you>/flux-serverless:0.0.3-int8 .
+#
+# No downloader stage and no HF token: the weights are a local COPY.
+
+ARG PYTHON_BASE=python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de
+
+FROM ${PYTHON_BASE}
+
+ARG BUILD_ID=dev
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    MODEL_PATH=/models/FLUX.1-dev-quant
+
+# cu128: sm_75-120, one image from Turing consumer cards through Blackwell.
+RUN pip install --no-cache-dir torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+
+COPY serverless/requirements.txt ./
+# bitsandbytes restores the serialized quantized weights at load; the import
+# check keeps a missing wheel from surfacing as a billed cold-start crash.
+RUN pip install --no-cache-dir -r requirements.txt bitsandbytes==0.50.0
+
+RUN python -c "import runpod, torch, diffusers, bitsandbytes; from diffusers import FluxPipeline"
+
+# Weights below the code layers, same reasoning as the main Dockerfile.
+COPY --from=snapshot / /models/FLUX.1-dev-quant
+RUN test -f /models/FLUX.1-dev-quant/model_index.json \
+    && test -d /models/FLUX.1-dev-quant/transformer
+
+COPY serverless/handler.py serverless/test_input.json ./
+COPY serverless/src ./src
+
+ENV HF_HUB_OFFLINE=1
+ENV BUILD_ID=${BUILD_ID}
+CMD ["python3", "-u", "handler.py"]
