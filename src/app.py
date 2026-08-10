@@ -73,8 +73,10 @@ INPUT_SCHEMA: dict[str, Any] = {
     "output_format": {"type": str, "required": False, "default": "png"},
 }
 
-# There is no negative_prompt field. FLUX.1-dev is guidance-distilled and
-# FluxPipeline has no such parameter, so the field is rejected instead of ignored.
+# There is no negative_prompt field. The pinned pipeline does accept one, but it
+# is inert unless true_cfg_scale > 1 (do_true_cfg gate), and true CFG runs the
+# transformer twice per step (~2x cost). Rejecting beats accepting a field that
+# defaults to a silent no-op; exposing it is a deliberate, priced schema change.
 
 BOUNDS: dict[str, tuple[float, float]] = {
     "num_inference_steps": (1, MAX_STEPS),

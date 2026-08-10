@@ -210,8 +210,10 @@ a short URL instead of megabytes of base64.
 | `output_format` | `png` | `png`, `jpeg` |
 
 Out-of-range values are rejected, not clamped. Booleans are rejected too, even though Python
-treats `true` as `1`. There is no `negative_prompt`: FLUX.1-dev is
-guidance-distilled and the pipeline ignores one, so accepting it would be misleading.
+treats `true` as `1`. There is no `negative_prompt`: the pinned pipeline accepts one but
+silently ignores it unless `true_cfg_scale > 1`, and true CFG runs the transformer twice per
+denoising step (~2x cost). Rejecting beats a silent no-op; exposing it would be a versioned
+schema change (`negative_prompt` + `true_cfg_scale` validated together) priced accordingly.
 
 ### The result-size cap, and why the handler enforces its own
 
