@@ -261,8 +261,9 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
     # An exception escaping this function makes the SDK send the caller the full
     # traceback plus the worker hostname and id, so caller-controlled input must
     # never raise. rp_validator itself can raise on valid JSON in runpod 1.11.0:
-    # non-dict input hits .copy(), and a huge number in the float-typed
-    # guidance_scale overflows the int-to-float coercion.
+    # non-dict input crashes it (TypeError while indexing, verified against the
+    # installed SDK), and a huge number in the float-typed guidance_scale raises
+    # OverflowError inside the int-to-float coercion.
     job_id = job.get("id", "unknown")
     raw = job.get("input")
     if not isinstance(raw, dict):

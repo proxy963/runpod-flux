@@ -333,11 +333,22 @@ def test_guidance_scale_accepts_an_int(run, pipeline):
 
 def test_bounds_survive_the_sdk_validator_bug(worker):
     """runpod 1.11.0's rp_validator skips `constraints` whenever a supplied value
-    matches the type of its default, so ranges are enforced in _check_bounds."""
+    matches the type of its default (the early `continue` at rp_validator.py:72),
+    so ranges are enforced in _check_bounds. Proven against the installed SDK
+    here, not just asserted in a docstring."""
     from runpod.serverless.utils import rp_validator
 
+    # Direct proof with a constraints-bearing schema: a value of the default's
+    # type sails past its own constraint...
+    probe = {"n": {"type": int, "required": False, "default": 5,
+                   "constraints": lambda n: 1 <= n <= 50}}
+    assert "errors" not in rp_validator.validate({"n": 10000}, probe)
+    # ...while a type mismatch reaches that same constraint and fails it,
+    # proving the check exists and the skip is what bypasses it.
+    assert "errors" in rp_validator.validate({"n": 10000.0}, probe)
+
     validated = rp_validator.validate({"prompt": "x", "num_inference_steps": 10000}, worker.INPUT_SCHEMA)
-    assert "errors" not in validated  # the SDK lets it through...
+    assert "errors" not in validated  # our schema: the SDK lets 10000 through...
     assert worker._check_bounds(validated["validated_input"])  # ...and we catch it
 
 
@@ -461,7 +472,7 @@ def test_missing_input_key_is_rejected(worker):
     ],
 )
 def test_non_dict_input_is_rejected_not_crashed(worker, bad_input):
-    """rp_validator crashes on non-dict input (.copy() / unhashable keys), and a
+    """rp_validator crashes on non-dict input (TypeError while indexing), and a
     crash here hands the caller a traceback plus the worker hostname and id."""
     result = worker.handler({"id": "t", "input": bad_input})
     assert rejected(result)
