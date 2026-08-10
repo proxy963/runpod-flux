@@ -421,9 +421,13 @@ measurements below show it adds almost no throughput. Measured on the same warm 
 The gain is 3% at batch 4. FLUX at 1024x1024 already saturates the GPU at batch 1: every step pushes about
 4,600 tokens through a 12B transformer, so there is no idle compute left for a second image.
 LLM token generation is the opposite case, where each token re-reads the whole model to do very
-little arithmetic, vLLM-style continuous batching exists to close that gap, and FLUX at this
-resolution has no such gap. Batching would start to pay at lower resolutions, fewer steps, or with a
-smaller model.
+little arithmetic, and vLLM-style continuous batching exists to close that gap.
+
+The prediction that batching would pay at lower resolutions was later measured true: at
+512x512/28 steps, batch-4 gains 1.22x on the A40, 1.46x on the H100, and 2.1x on the
+int8 4090 build — quantized inference benefits most because batching amortizes exactly the
+per-matmul overhead int8 adds. The gain decays with size (up to 1.31x at 768, 1.08-1.18x at
+1024, ~1.0x at 1536). Rule: batch small images, never bother at 1024 and above.
 
 Worker warmth matters more: a cold start adds about 17 s of billed time. `concurrency_modifier`, which lets one worker claim several jobs, looks like it should
 help with that. I tested it on two endpoints built from the same image, differing only in that
